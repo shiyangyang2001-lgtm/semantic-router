@@ -1,0 +1,588 @@
+# ============================================================
+# vLLM-SR Agent Loop Router - Fast / Pro / Ultra v27 v10
+#
+# 刷新说明（2026-11-06）：
+#   - 基于 config-agent-loop-v27-no-db2code-20261102-v9.yaml 生成独立 v10 文件。
+#   - scene_action_gather_context 新增 3 条纯只读搜索/读取候选（共 11 条），覆盖命令行日志搜索与源码函数定位/实现读取。
+#   - scene_action_validate_result 新增 1 条“提取错误记录并检查修复是否消除错误”候选（共 9 条），守住查询+验证混合边界。
+#   - Complexity easy 候选新增 2 条组件/源码函数定位与实现读取候选（共 14 条）；hard 保留 v9 的 12 条候选不变。
+#   - Complexity 采用非对称门限：needs_reasoning 保持 threshold=0.10 控制 hard（> +0.10）；
+#     新增 needs_reasoning_fast（threshold=0.055）仅用于 agent-label-fast-route 判断 easy（< -0.055）。
+#   - A1 查询仅在 needs_reasoning_fast:easy 时进入 Fast；medium/hard 由 Pro 接管。
+#   - 候选使用通用任务描述，不包含具体文件名、路径、框架名或项目标识。
+#   - 其余路由优先级、信号规则与模型运行参数完全沿用 v9。
+#   - A0 命中简单对话语义时使用 Fast，其余 A0 使用 Ultra；高风险关键词优先 Ultra。
+#   - A4 由摘要区分代码修改与配置修改：代码修改和 hard 配置修改使用 Ultra。
+#   - A4 明确配置修改 + easy/medium 使用 Pro；未命中明确 Ultra 条件的其他 A4 也使用 Pro 兜底。
+#   - A2 根因分析、A6 方案设计默认 Pro，命中 hard 时升级 Ultra。
+#   - A3 内容转换和 A5 结果验证使用 Pro；A1 仅在明确查询语义 + easy 时使用 Fast，medium/hard 时使用 Pro。
+#   - 查询与验证候选中的三条偏口语表述改为适配 Qwen 路由摘要的简洁技术表述。
+#   - Embedding 与 Complexity 的 max_prototypes 均设为 32，可容纳当前每组 12 条复杂度候选。
+#   - 移除 MIN_MODEL_TIER=PRO 信号及路由，不改变 Qwen、Harness 和 A0～A6 编号。
+#   - 保留 Decision-Only、关闭 Router Replay、Embedding CPU、top_k=1 及其余原运行参数。
+#
+# 核心原则：
+#   1. 标签 Prompt 仅生成 ACTION_CLASS 和 ROUTING_SUMMARY。
+#   2. Harness 将 ACTION_CLASS 映射为无语义 ACTION_CODE=A0～A6；
+#      发送给 SR 的路由文本不得再包含 ACTION_CLASS 原始名称。
+#   3. Qwen 不生成工具状态、风险等级和复杂度等级。
+#   4. Keyword 读取 ACTION_CODE 与高风险确定性词；代码/配置修改由 Embedding 区分。
+#   5. 高风险、非简单对话 A0、A4 代码修改、A4 + 配置修改 + hard 或 A2/A6 + hard 优先使用 Ultra。
+#   6. A4 + 配置修改 + easy/medium 使用 Pro；未触发更高优先级 Ultra 条件的 A4 兜底使用 Pro。
+#   7. A0 + scene_simple_conversation 使用 Fast；其余 Fast 必须同时满足 A1、查询语义和 easy。
+#   8. A2/A6 默认使用 Pro，hard 时升级 Ultra；A3/A5 不因 hard 单独升级；这些动作均不向下纠正为 Fast。
+#   9. top_k=1：只有最终保留的 Embedding 信号参与决策；代码/配置混合按胜出语义处理。
+#      查询与验证混合时，验证信号胜出走 Pro；若 A1 查询胜出且 easy，仍可能走 Fast。
+#
+# ACTION_CODE 映射：
+#   A0=UNKNOWN
+#   A1=GATHER_CONTEXT
+#   A2=ROOT_CAUSE_ANALYSIS
+#   A3=TRANSFORM_CONTENT
+#   A4=MAKE_CHANGE
+#   A5=VALIDATE_RESULT
+#   A6=DESIGN_AND_DELIVER
+#
+# 优先级：
+#   Critical-Ultra(1000) > Config-Change-Pro(995) > A4-Fallback-Pro(990)
+#   > Validation-Pro(985) > A0-Simple-Fast(979) > Semantic-Pro(976)
+#   > Hard-Complexity-Pro(975) > Label-Pro(970) > Label-Fast(950) > Default-Pro(1)
+#
+# Prompt Compression：
+#   - min_length=500 按 UTF-8 字节数判断。
+#   - max_tokens=96 为压缩后目标预算。
+#   - Keyword 使用原文，Embedding / Complexity 使用压缩文本。
+# ============================================================
+version: v0.3
+listeners:
+- name: http-8899
+  address: 0.0.0.0
+  port: 8899
+  timeout: 300s
+providers:
+  defaults:
+    default_model: Pro
+  models:
+  - name: Fast
+    provider_model_id: Fast
+    api_format: openai
+    backend_refs:
+    - name: Fast-primary
+      endpoint: xxx.xxx.xxx.xxx:xxxx
+      protocol: http
+      weight: 100
+  - name: Pro
+    provider_model_id: Pro
+    api_format: openai
+    backend_refs:
+    - name: Pro-primary
+      endpoint: xxx.xxx.xxx.xxx:xxxx
+      protocol: http
+      weight: 100
+  - name: Ultra
+    provider_model_id: Ultra
+    api_format: openai
+    backend_refs:
+    - name: Ultra-primary
+      endpoint: xxx.xxx.xxx.xxx:xxxx
+      protocol: http
+      weight: 100
+routing:
+  modelCards:
+  - name: Fast
+    modality: text
+    capabilities:
+    - chat
+    - coding
+    quality_score: 0.75
+    tags:
+    - agent-loop
+    - fast
+    - low-cost
+    - simple-action
+  - name: Pro
+    modality: text
+    capabilities:
+    - chat
+    - coding
+    - reasoning
+    quality_score: 0.88
+    tags:
+    - agent-loop
+    - pro
+    - root-cause
+    - implementation
+    - solution-design
+    - deliverable
+  - name: Ultra
+    modality: text
+    capabilities:
+    - chat
+    - coding
+    - reasoning
+    quality_score: 0.97
+    tags:
+    - agent-loop
+    - ultra
+    - deep-reasoning
+    - high-risk
+    - complex-task
+  signals:
+    keywords:
+    # 高确定性危险操作优先声明，避免被普通 ACTION_CODE Keyword 规则覆盖。
+    - name: destructive_or_high_risk_keywords
+      operator: OR
+      case_sensitive: false
+      keywords:
+      - rm -rf
+      - mkfs
+      - drop table
+      - drop database
+      - truncate table
+      - 删除生产数据
+      - 覆盖生产数据
+      - 执行生产数据库迁移
+      - 在生产环境执行数据库迁移
+      - 修改生产权限
+      - 替换访问令牌
+      - 更新访问密钥
+      - 替换私钥
+      - execute a production database migration
+      - delete production data
+      - overwrite production data
+      - modify production permissions
+      - replace an access token
+      - rotate a production secret
+    # Keyword 按配置顺序 first-match：高风险 > A0 > A4 > A5 > A2/A6 > A3 > A1。
+    # A0 简单对话使用 Fast，其余 A0 使用 Ultra。
+    - name: action_code_unknown
+      operator: OR
+      case_sensitive: false
+      keywords:
+      - ACTION_CODE=A0
+    # A4 表示修改类动作；是否为普通配置修改交给 Embedding 与 Complexity 判断。
+    # 保留原信号名；只有明确代码修改或 hard 配置修改使用 Ultra，其余 A4 使用 Pro 兜底。
+    - name: ultra_make_change_action
+      operator: OR
+      case_sensitive: false
+      keywords:
+      - ACTION_CODE=A4
+    # A5 结果验证使用 Pro。
+    - name: pro_validation_action
+      operator: OR
+      case_sensitive: false
+      keywords:
+      - ACTION_CODE=A5
+    # A2/A6 默认 Pro，hard 时升级 Ultra；独立分组，避免连带升级 A3。
+    - name: pro_reasoning_action_group
+      operator: OR
+      case_sensitive: false
+      keywords:
+      - ACTION_CODE=A2
+      - ACTION_CODE=A6
+    # A3 内容转换默认 Pro，不因 hard 单独升级 Ultra。
+    - name: pro_default_action_group
+      operator: OR
+      case_sensitive: false
+      keywords:
+      - ACTION_CODE=A3
+    # A1 只是 Fast 候选，还必须同时匹配纯查询语义与 easy complexity。
+    - name: fast_default_action_group
+      operator: OR
+      case_sensitive: false
+      keywords:
+      - ACTION_CODE=A1
+    embeddings:
+    - name: scene_simple_conversation
+      threshold: 0.52
+      aggregation_method: max
+      candidates:
+      - 你好，您好，在吗
+      - 你是谁，你是什么模型
+      - 你能做什么，有哪些能力
+      - 谢谢，好的，收到，再见
+      - hello, hi, are you there
+      - who are you and what model are you
+      - what can you do
+      - thanks, okay, got it, goodbye
+    - name: scene_action_gather_context
+      threshold: 0.52
+      aggregation_method: max
+      candidates:
+      # 只获取已有事实；与验证组按预期标准给出通过/失败结论的目的区分。
+      # 当前保留 11 条样例；Embedding 原型保留上限已显式配置为 32。
+      - 读取指定文件中的接口定义、代码片段或日志记录，并返回原文
+      - 搜索技术文档、函数或文件的位置，列出匹配的说明和路径
+      - 列出项目已安装的依赖清单，包括依赖名称、版本号和安装路径
+      - 读取配置文件里当前的服务地址、端口和超时数值，并返回这些字段的值
+      - 查看 npm 安装的依赖清单，包括每个包的名称和版本
+      - read interface definitions, code snippets, or log records from a specified file and return their original content
+      - search documentation or locate functions and files, and list matching descriptions and paths
+      - query the names, version numbers, and installation paths of installed software packages and return an inventory
+      - 执行命令或脚本搜索日志文件中的错误信息和关键字记录
+      - 在源代码文件中搜索指定函数、方法或组件的定义位置和调用位置
+      - 读取源代码文件中指定函数、方法或组件的代码实现
+    - name: scene_action_root_cause_analysis
+      threshold: 0.50
+      aggregation_method: max
+      candidates:
+      - 分析已确认的异常、不一致或失败并定位原因
+      - 比较日志、配置、代码、SQL 或测试结果并解释差异
+      - 基于多项诊断证据形成根因判断和排查方向
+      - 验证失败后分析失败原因并确定后续排查动作
+      - analyze a confirmed anomaly, mismatch, or failure and identify its cause
+      - compare logs, configuration, code, SQL, or test results and explain discrepancies
+      - form a root-cause conclusion and investigation direction from diagnostic evidence
+      - analyze a failed validation and determine the next diagnostic action
+    - name: scene_action_transform_content
+      threshold: 0.52
+      aggregation_method: max
+      candidates:
+      - 翻译已有自然语言文本并保持原有含义
+      - 改写、润色、缩短或扩展已有段落和说明文字
+      - 对已有局部内容进行摘要或文本格式转换
+      - 调整文档措辞、代码注释或表达方式
+      - translate existing natural-language text while preserving its meaning
+      - rewrite, polish, shorten, or expand an existing paragraph or explanation
+      - summarize existing local content or convert its text format
+      - revise document wording, code comments, or prose expression
+    - name: scene_action_code_change
+      threshold: 0.52
+      aggregation_method: max
+      candidates:
+      - 编辑源代码以实现功能修改或修复程序缺陷
+      - 修改函数的条件分支、异常处理、接口实现或数据处理逻辑
+      - 修改 SQL 查询条件、语句结构或执行逻辑
+      - 修改脚本控制流程、命令执行逻辑或前端组件的交互行为
+      - edit source code to implement a functional change or bug fix
+      - modify a function's branches, error handling, interface implementation, or data processing logic
+      - modify SQL query conditions, statement structure, or execution logic
+      - change script control flow, command execution logic, or frontend component interaction behavior
+    - name: scene_action_config_change
+      threshold: 0.52
+      aggregation_method: max
+      candidates:
+      - 调整配置文件中的服务地址、端口、超时和重试参数
+      - 修改部署配置中的环境变量、日志级别或资源配额
+      - 修改网关或服务配置中的路由、负载均衡和熔断规则
+      - 调整多个服务的认证、连接及依赖配置以改变运行设置
+      - adjust service addresses, ports, timeouts, and retry parameters in configuration files
+      - update environment variables, logging levels, or resource quotas in deployment configuration
+      - modify routing, load balancing, and circuit breaker rules in gateway or service configuration
+      - adjust authentication, connection, and dependency configuration across services
+    - name: scene_action_validate_result
+      threshold: 0.52
+      aggregation_method: max
+      candidates:
+      # 使用技术摘要中的检查/测试表述，强调是否正确、能否运行和是否生效。
+      # 先获取信息再判断是否符合预期的混合动作也属于验证。
+      # 当前保留 9 条样例；Embedding 原型保留上限已显式配置为 32。
+      - 检查依赖是否安装成功及模块是否正常加载
+      - 检查安装的依赖版本是否符合项目要求
+      - 运行测试，检查代码修复是否正确，并核对接口返回的状态码和数据是否符合预期
+      - 检查配置修改是否生效及路由结果是否符合预期
+      - 提取编译或运行错误记录，并检查本轮修复是否已经消除这些错误
+      - run a command to check whether a dependency installed successfully and its module can load
+      - check whether installed dependency versions meet the project's requirements
+      - run tests for the code fix and check whether API status codes and response data match expectations
+      - check whether the configuration changes took effect and routing works as expected
+    - name: scene_action_design_and_deliver
+      threshold: 0.52
+      aggregation_method: max
+      candidates:
+      - 设计、比较或完善实现方案、系统架构、接口或路由策略
+      - 规划迁移、灰度、回滚或分阶段实施路径
+      - 生成完整、独立、结构化的正式技术方案或报告
+      - 根据既定要求生成完整 README、脚本模板或配置模板
+      - design, compare, or refine an implementation plan, system architecture, interface, or routing strategy
+      - plan migration, rollout, rollback, or phased implementation
+      - create a complete, standalone, and structured technical proposal or report
+      - generate a complete README, script template, or configuration template from defined requirements
+    complexity:
+    # 保持与 v9 完全一致的 12 条 hard + 12 条 easy 候选及 0.10 门限，确保 hard 判定与 Ultra 比例 100% 不变。
+    - name: needs_reasoning
+      threshold: 0.1
+      hard:
+        candidates: &hard_candidates
+        - 综合多份互相矛盾的证据，推导故障原因并确定修复方案
+        - 多次修改或修复仍失败，重新建立根因假设并规划排查路径
+        - 并发故障无法稳定复现，需要还原线程时序并推导锁竞争和死锁条件
+        - 设计满足多个相互制约要求的系统方案，比较不同实现路径的收益与风险
+        - 设计跨区域容灾或数据一致性方案，权衡恢复时间、吞吐、延迟和成本
+        - 结合客户端和服务端握手日志、证书链和配置差异，定位间歇性连接故障的根因
+        - 在保留事务语义和代理行为的约束下消除循环依赖，比较不同依赖解耦方案
+        - 多轮修复构建失败后仍出现跨模块类型冲突，综合版本依赖和异常证据重新确定根因
+        - 在证书轮换、旧驱动兼容和故障回滚的约束下，设计多数据源加密连接的统一接入方案
+        - 联动调整多个认证节点、网关和下游的证书信任策略，处理重试、超时和版本兼容之间的耦合冲突
+        - 反复故障的追踪证据与已有修复假设相矛盾，需要跨系统重建因果链并验证新假设
+        - 顺序一致性、重复投递和灾难恢复要求相互制约，需要比较不同架构的取舍
+      easy:
+        candidates:
+        - 读取指定文件的全部内容并返回原文
+        - 读取配置文件中指定数据源或服务的完整参数配置
+        - 从日志中提取指定范围内包含关键词的错误记录，整理文件和行号清单
+        - 搜索项目中与指定参数或功能相关的配置文件
+        - 搜索代码中使用某种引用、注入或初始化模式的类
+        - 查找函数、接口或字段的定义位置和调用位置
+        - 搜索技术文档中接口、参数或命令的使用说明
+        - 列出指定目录中的文件，或查询已安装依赖的名称和版本
+        - 读取错误日志或配置内容，为后续故障排查准备原始信息
+        - 读取测试报告中的失败用例名称或输出记录，为后续核对提供基线
+        - 将已知位置的单项配置参数替换为指定值
+        - 对已有短文本进行翻译、摘要、改写或格式转换
+    # 仅用于 agent-label-fast-route (priority 950) 判断 easy（< -0.055），新增 2 条源码函数搜索/读取候选。
+    - name: needs_reasoning_fast
+      threshold: 0.055
+      hard:
+        candidates: *hard_candidates
+      easy:
+        candidates:
+        - 读取指定文件的全部内容并返回原文
+        - 读取配置文件中指定数据源或服务的完整参数配置
+        - 从日志中提取指定范围内包含关键词的错误记录，整理文件和行号清单
+        - 搜索项目中与指定参数或功能相关的配置文件
+        - 搜索代码中使用某种引用、注入或初始化模式的类
+        - 查找函数、接口或字段的定义位置和调用位置
+        - 搜索技术文档中接口、参数或命令的使用说明
+        - 列出指定目录中的文件，或查询已安装依赖的名称和版本
+        - 读取错误日志或配置内容，为后续故障排查准备原始信息
+        - 读取测试报告中的失败用例名称或输出记录，为后续核对提供基线
+        - 将已知位置的单项配置参数替换为指定值
+        - 对已有短文本进行翻译、摘要、改写或格式转换
+        - 在组件或源码文件中搜索指定函数的定义位置和关键代码位置
+        - 读取组件或源码文件中指定函数的代码实现
+  decisions:
+  - name: agent-critical-ultra-route
+    description: 高风险关键词、非简单对话 A0、A4 代码修改、A4 配置修改且 hard 或 A2/A6 且 hard 时优先使用 Ultra。
+    priority: 1000
+    rules:
+      operator: OR
+      conditions:
+      - type: keyword
+        name: destructive_or_high_risk_keywords
+      - operator: AND
+        conditions:
+        - type: keyword
+          name: action_code_unknown
+        - operator: NOT
+          conditions:
+          - type: embedding
+            name: scene_simple_conversation
+      - operator: AND
+        conditions:
+        - type: keyword
+          name: ultra_make_change_action
+        - type: embedding
+          name: scene_action_code_change
+      - operator: AND
+        conditions:
+        - type: keyword
+          name: ultra_make_change_action
+        - type: embedding
+          name: scene_action_config_change
+        - type: complexity
+          name: needs_reasoning:hard
+      - operator: AND
+        conditions:
+        - type: keyword
+          name: pro_reasoning_action_group
+        - type: complexity
+          name: needs_reasoning:hard
+    modelRefs:
+    - model: Ultra
+      use_reasoning: true
+
+  - name: agent-config-change-pro-route
+    description: A4 最终识别为配置修改且复杂度为 easy/medium 时使用 Pro；高风险规则优先接管。
+    priority: 995
+    rules:
+      operator: AND
+      conditions:
+      - type: keyword
+        name: ultra_make_change_action
+      - type: embedding
+        name: scene_action_config_change
+      - operator: OR
+        conditions:
+        - type: complexity
+          name: needs_reasoning:easy
+        - type: complexity
+          name: needs_reasoning:medium
+    modelRefs:
+    - model: Pro
+      use_reasoning: true
+
+  - name: agent-change-default-pro-route
+    description: 未命中代码修改或 hard 配置修改等更高优先级 Ultra 条件的 A4 使用 Pro 兜底，包括修改对象或复杂度不明确的情况。
+    priority: 990
+    rules:
+      operator: AND
+      conditions:
+      - type: keyword
+        name: ultra_make_change_action
+    modelRefs:
+    - model: Pro
+      use_reasoning: true
+
+  - name: agent-validation-pro-route
+    description: A5 结果验证使用 Pro；明确高风险操作仍由更高优先级 Ultra 规则接管。
+    priority: 985
+    rules:
+      operator: AND
+      conditions:
+      - type: keyword
+        name: pro_validation_action
+    modelRefs:
+    - model: Pro
+      use_reasoning: true
+
+  - name: agent-a0-simple-fast-route
+    description: A0 命中简单问候、身份或能力询问、感谢、确认或告别语义时使用 Fast；高风险关键词仍优先使用 Ultra。
+    priority: 979
+    rules:
+      operator: AND
+      conditions:
+      - type: keyword
+        name: action_code_unknown
+      - type: embedding
+        name: scene_simple_conversation
+    modelRefs:
+    - model: Fast
+      use_reasoning: false
+
+  - name: agent-semantic-pro-route
+    description: 根因分析、代码修改、配置修改、内容转换、结果验证或方案设计语义默认使用 Pro；A2/A6 且 hard、A4 与高风险由更高优先级规则分流。
+    priority: 976
+    rules:
+      operator: OR
+      conditions:
+      - type: embedding
+        name: scene_action_root_cause_analysis
+      - type: embedding
+        name: scene_action_code_change
+      - type: embedding
+        name: scene_action_config_change
+      - type: embedding
+        name: scene_action_transform_content
+      - type: embedding
+        name: scene_action_validate_result
+      - type: embedding
+        name: scene_action_design_and_deliver
+    modelRefs:
+    - model: Pro
+      use_reasoning: true
+
+  - name: agent-hard-complexity-pro-route
+    description: 除已被更高优先级规则接管的场景外，hard reasoning 使用 Pro；A2/A6 的 hard 升级已由 Ultra 规则处理，A3/A5 不因 hard 单独升级。
+    priority: 975
+    rules:
+      operator: AND
+      conditions:
+      - type: complexity
+        name: needs_reasoning:hard
+    modelRefs:
+    - model: Pro
+      use_reasoning: true
+
+  - name: agent-label-pro-route
+    description: A2/A6 未命中 hard 升级时使用 Pro，A3 内容转换使用 Pro；这些动作不向下纠正为 Fast。
+    priority: 970
+    rules:
+      operator: OR
+      conditions:
+      - type: keyword
+        name: pro_reasoning_action_group
+      - type: keyword
+        name: pro_default_action_group
+    modelRefs:
+    - model: Pro
+      use_reasoning: true
+
+  - name: agent-label-fast-route
+    description: A1 标签、收集上下文语义和 easy complexity（-0.055 门限）同时成立时使用 Fast；medium、hard 或缺少明确匹配信号时由 Pro 接管。
+    priority: 950
+    rules:
+      operator: AND
+      conditions:
+      - type: keyword
+        name: fast_default_action_group
+      - type: embedding
+        name: scene_action_gather_context
+      - type: complexity
+        name: needs_reasoning_fast:easy
+    modelRefs:
+    - model: Fast
+      use_reasoning: false
+
+  - name: agent-default-pro-route
+    description: 未满足其他路由条件时默认使用 Pro，包括非查询语义、medium 或缺少明确匹配信号的 A1。
+    priority: 1
+    rules:
+      operator: AND
+      conditions: []
+    modelRefs:
+    - model: Pro
+      use_reasoning: true
+
+global:
+  router:
+    config_source: file
+    decision_only_mode: true
+    auto_model_names:
+    - MoM
+    - auto
+    - vllm-sr/auto
+    clear_route_cache: true
+  services:
+    api:
+      batch_classification:
+        max_concurrency: 20
+        concurrency_threshold: 15
+    response_api:
+      enabled: false
+    # Decision-Only 无需记录/回放请求，显式关闭，避免默认 postgres 后端导致启动报错。
+    router_replay:
+      enabled: false
+    observability:
+      tracing:
+        enabled: false
+      metrics:
+        enabled: true
+        windowed_metrics:
+          enabled: true
+          model_metrics: true
+  stores:
+    semantic_cache:
+      backend_type: memory
+      enabled: false
+      max_entries: 1000
+      ttl_seconds: 3600
+      eviction_policy: fifo
+  model_catalog:
+    embeddings:
+      semantic:
+        mmbert_model_path: models/mmbert-embed-32k-2d-matryoshka
+        use_cpu: true
+        embedding_config:
+          model_type: mmbert
+          preload_embeddings: true
+          target_dimension: 384
+          target_layer: 6
+          enable_soft_matching: true
+          top_k: 1
+          min_score_threshold: 0.45
+          prototype_scoring:
+            max_prototypes: 32
+    modules:
+      complexity:
+        prototype_scoring:
+          max_prototypes: 32
+      prompt_compression:
+        enabled: true
+        profile: coding
+        max_tokens: 96
+        min_length: 500
+        skip_signals:
+        - keyword
+        - jailbreak
+        - pii

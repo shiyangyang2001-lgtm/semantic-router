@@ -79,3 +79,15 @@ Latest official tutorials mirror the same top-level taxonomy:
 - Harness and smoke manifests moved to `e2e/config/`
 
 The old full-example trees under `config/intelligent-routing/`, `config/memory-rag/`, `config/multi-modal/`, `config/observability/`, and `config/prompt-guard/` were retired in v0.3. Use `config/config.yaml` as the exhaustive contract reference, then copy or trim it into deployment-specific `config.yaml` files as needed.
+
+## Agent Loop Decision-Only 参考配置
+
+[config-agent-loop-v27-no-db2code-20261106-v10.yaml](config-agent-loop-v27-no-db2code-20261106-v10.yaml) 是 v27 v10（2026-11-06）的完整参考配置，原样保留 Fast / Pro / Ultra 三档路由规则、候选文本、阈值和运行参数。该配置启用 Decision-Only，默认返回 `Pro`，并关闭 Router Replay。
+
+输入由上游 Harness 提供 `ACTION_CODE=A0`～`A6` 和 `ROUTING_SUMMARY`。部署前需要按环境处理以下项目：
+
+- 准备 `models/mmbert-embed-32k-2d-matryoshka` 对应的模型文件，或调整模型目录。配置使用 CPU、384 维、第 6 层 Embedding，以及提示压缩。
+- 三处 `endpoint: xxx.xxx.xxx.xxx:xxxx` 为原文件中的占位地址。纯 Decision-Only 部署可以删除各类型的 `backend_refs`；保留时需替换为合法的主机地址和端口。
+- 当前 030 分支默认识别自动选模名 `auto` 和 `MoM`。原文件中的 `global.router.auto_model_names` 列表不被当前版本读取；需要自定义名称时，请使用单值字段 `global.router.auto_model_name`。直接发送 `model: vllm-sr/auto` 不会按自动选模处理。
+
+该参考配置已通过当前分支的 Go 配置加载检查；完整模型推理和部署效果仍需结合实际模型文件及输入数据验证。
